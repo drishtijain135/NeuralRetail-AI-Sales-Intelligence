@@ -1,0 +1,361 @@
+name: NeuralRetail CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy_env:
+        description: "Deployment target"
+        required: false
+        default: "staging"
+
+env:
+  PYTHON_VERSION: "3.12"
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository_owner }}/neuralretail
+
+jobs:
+  # ── Lint & Format ───────────────────────────────────────────────────────────
+  lint:
+    name: Lint & Format Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install lint dependencies
+        run: pip install ruff black mypy
+
+      - name: Run Ruff linter
+        run: ruff check app/ dashboard/ tests/ --output-format=github
+
+      - name: Run Black format check
+        run: black --check app/ dashboard/ tests/ main.py train.py generate_data.py
+
+      - name: Run MyPy type check
+        run: mypy app/core/ app/ml/ --ignore-missing-imports --no-strict-optional
+        continue-on-error: true   # warn but don't fail CI on type errors
+
+  # ── Unit Tests ──────────────────────────────────────────────────────────────
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: lint
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ matrix.python-version }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-${{ matrix.python-version }}-
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Create required directories
+        run: mkdir -p data/raw data/processed data/models logs reports/coverage
+
+      - name: Run unit tests
+        env:
+          APP_ENV: testing
+          DATABASE_URL: sqlite:///./test.db
+          REDIS_URL: redis://localhost:6379/0
+          MLFLOW_TRACKING_URI: file:///tmp/mlflow
+          MODEL_SAVE_PATH: ./data/models
+        run: |
+          pytest tests/unit/ \
+            -v \
+            --tb=short \
+            --cov=app \
+            --cov-report=xml:reports/coverage.xml \
+            --cov-report=term-missing \
+            --cov-fail-under=60 \
+            -m "not slow"
+
+      - name: Upload coverage report
+        uses: codecov/codecov-action@v4
+        if: matrix.python-version == '3.12'
+        with:
+          file: reports/coverage.xml
+          flags: unit
+          name: unit-coverage
+        continue-on-error: true
+
+  # ── Integration Tests ────────────────────────────────────────────────────────
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    needs: unit-tests
+
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Create required directories
+        run: mkdir -p data/raw data/processed data/models logs reports
+
+      - name: Run integration tests
+        env:
+          APP_ENV: testing
+          DATABASE_URL: sqlite:///./test_integration.db
+          REDIS_URL: redis://localhost:6379/0
+          MLFLOW_TRACKING_URI: file:///tmp/mlflow
+          MODEL_SAVE_PATH: ./data/models
+          LOG_LEVEL: WARNING
+        run: |
+          pytest tests/integration/ \
+            -v \
+            --tb=short \
+            --cov=app \
+            --cov-report=xml:reports/integration_coverage.xml \
+            -m "not slow"
+
+  # ── Data Generation Smoke Test ───────────────────────────────────────────────
+  smoke-test-datagen:
+    name: Data Generation Smoke Test
+    runs-on: ubuntu-latest
+    needs: unit-tests
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run data generation (small scale)
+        env:
+          NUM_CUSTOMERS: 1000
+          NUM_PRODUCTS: 50
+          NUM_TRANSACTIONS: 5000
+          MLFLOW_TRACKING_URI: file:///tmp/mlflow
+          MODEL_SAVE_PATH: ./data/models
+        run: |
+          python generate_data.py \
+            --customers 1000 \
+            --products 50 \
+            --transactions 5000
+
+      - name: Verify output files
+        run: |
+          python -c "
+          from pathlib import Path
+          required = [
+            'data/raw/products.parquet',
+            'data/raw/customers.parquet',
+            'data/raw/transactions.parquet',
+            'data/processed/daily_demand.parquet',
+            'data/processed/rfm_features.parquet',
+            'data/processed/churn_features.parquet',
+          ]
+          for f in required:
+            p = Path(f)
+            assert p.exists(), f'Missing: {f}'
+            assert p.stat().st_size > 0, f'Empty: {f}'
+            print(f'✓ {f} ({p.stat().st_size:,} bytes)')
+          print('All data files verified.')
+          "
+
+      - name: Run model training (small scale)
+        env:
+          MLFLOW_TRACKING_URI: file:///tmp/mlflow
+          MODEL_SAVE_PATH: ./data/models
+          CHURN_THRESHOLD: "0.5"
+        run: |
+          python train.py \
+            --forecast-products 3 \
+            --n-clusters 3
+
+      - name: Verify model files
+        run: |
+          python -c "
+          from pathlib import Path
+          model_dir = Path('data/models')
+          models = list(model_dir.glob('*.pkl'))
+          print(f'Found {len(models)} model files:')
+          for m in models:
+            print(f'  ✓ {m.name} ({m.stat().st_size:,} bytes)')
+          assert len(models) >= 2, 'Expected at least churn + kmeans models'
+          "
+
+      - name: Upload smoke test artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-test-data
+          path: |
+            data/raw/*.parquet
+            data/processed/*.parquet
+          retention-days: 1
+
+  # ── Build Docker Images ──────────────────────────────────────────────────────
+  build-docker:
+    name: Build Docker Images
+    runs-on: ubuntu-latest
+    needs: [unit-tests, integration-tests]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata for API image
+        id: meta-api
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-api
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and push API image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: docker/Dockerfile.api
+          push: true
+          tags: ${{ steps.meta-api.outputs.tags }}
+          labels: ${{ steps.meta-api.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Extract metadata for Dashboard image
+        id: meta-dash
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-dashboard
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and push Dashboard image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: docker/Dockerfile.dashboard
+          push: true
+          tags: ${{ steps.meta-dash.outputs.tags }}
+          labels: ${{ steps.meta-dash.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ── Security Scan ────────────────────────────────────────────────────────────
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Bandit
+        run: pip install bandit[toml]
+
+      - name: Run Bandit security scan
+        run: |
+          bandit -r app/ main.py train.py generate_data.py \
+            -ll \
+            --skip B101,B311 \
+            -f json \
+            -o reports/bandit.json || true
+
+      - name: Install pip-audit
+        run: pip install pip-audit
+
+      - name: Audit dependencies for vulnerabilities
+        run: pip-audit -r requirements.txt --ignore-vuln PYSEC-2022-42969 || true
+
+  # ── Release Notes ────────────────────────────────────────────────────────────
+  release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    needs: [build-docker, smoke-test-datagen]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:')
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Extract version from commit message
+        id: version
+        run: |
+          VERSION=$(echo "${{ github.event.head_commit.message }}" | grep -oP 'release: v\K[0-9]+\.[0-9]+\.[0-9]+')
+          echo "version=v${VERSION}" >> $GITHUB_OUTPUT
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: NeuralRetail ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

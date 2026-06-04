@@ -1,0 +1,172 @@
+version: "3.9"
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# NeuralRetail – Docker Compose
+# Services: PostgreSQL, Redis, MLflow, FastAPI, Streamlit Dashboard
+# ═══════════════════════════════════════════════════════════════════════════════
+
+x-common-env: &common-env
+  APP_ENV: ${APP_ENV:-development}
+  DATABASE_URL: postgresql://${POSTGRES_USER:-neuralretail}:${POSTGRES_PASSWORD:-neuralretail_secret}@postgres:5432/${POSTGRES_DB:-neuralretail}
+  REDIS_URL: redis://redis:6379/0
+  MLFLOW_TRACKING_URI: http://mlflow:5001
+  MODEL_SAVE_PATH: /app/data/models
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+services:
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: neuralretail-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-neuralretail}
+      POSTGRES_USER: ${POSTGRES_USER:-neuralretail}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-neuralretail_secret}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-neuralretail}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - neuralretail-net
+
+  # ── Redis ───────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: neuralretail-redis
+    restart: unless-stopped
+    command: redis-server --save 20 1 --loglevel warning
+    volumes:
+      - redis_data:/data
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - neuralretail-net
+
+  # ── MLflow Tracking Server ───────────────────────────────────────────────────
+  mlflow:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.mlflow
+    container_name: neuralretail-mlflow
+    restart: unless-stopped
+    environment:
+      MLFLOW_BACKEND_STORE_URI: postgresql://${POSTGRES_USER:-neuralretail}:${POSTGRES_PASSWORD:-neuralretail_secret}@postgres:5432/${POSTGRES_DB:-neuralretail}
+      MLFLOW_DEFAULT_ARTIFACT_ROOT: /mlflow/artifacts
+    volumes:
+      - mlflow_artifacts:/mlflow/artifacts
+    ports:
+      - "5001:5001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - neuralretail-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ── Data Generation + Model Training (one-shot) ──────────────────────────────
+  trainer:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    container_name: neuralretail-trainer
+    command: >
+      bash -c "
+        echo 'Generating synthetic data...' &&
+        python generate_data.py &&
+        echo 'Training ML models...' &&
+        python train.py &&
+        echo 'Training complete!'
+      "
+    environment:
+      <<: *common-env
+      NUM_CUSTOMERS: ${NUM_CUSTOMERS:-50000}
+      NUM_PRODUCTS: ${NUM_PRODUCTS:-2000}
+      NUM_TRANSACTIONS: ${NUM_TRANSACTIONS:-500000}
+    volumes:
+      - ./data:/app/data
+      - mlflow_artifacts:/app/mlflow/artifacts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+    networks:
+      - neuralretail-net
+    profiles:
+      - train  # Run with: docker compose --profile train up trainer
+
+  # ── FastAPI REST API ─────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    container_name: neuralretail-api
+    restart: unless-stopped
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --workers 4
+    environment:
+      <<: *common-env
+      API_HOST: 0.0.0.0
+      API_PORT: "8000"
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - neuralretail-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ── Streamlit Dashboard ──────────────────────────────────────────────────────
+  dashboard:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.dashboard
+    container_name: neuralretail-dashboard
+    restart: unless-stopped
+    environment:
+      <<: *common-env
+      API_BASE_URL: http://api:8000
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "${DASHBOARD_PORT:-8501}:8501"
+    depends_on:
+      - api
+    networks:
+      - neuralretail-net
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  mlflow_artifacts:
+    driver: local
+
+networks:
+  neuralretail-net:
+    driver: bridge
